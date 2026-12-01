@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111111">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
+<link rel="apple-touch-icon" href="icon.svg">
+<title>Shot List AI</title>
+<style>
+  :root { --bg:#111; --card:#1c1c1e; --text:#f2f2f2; --muted:#9a9a9f; --accent:#f5c518; --line:#2c2c2e; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.45 -apple-system,system-ui,sans-serif;
+         padding: env(safe-area-inset-top) 16px calc(24px + env(safe-area-inset-bottom)); max-width:720px; margin-inline:auto; }
+  header { display:flex; justify-content:space-between; align-items:center; padding:16px 0 8px; }
+  h1 { font-size:1.25rem; margin:0; }
+  h2 { font-size:1rem; color:var(--accent); margin:24px 0 8px; }
+  button { font:inherit; border:0; border-radius:10px; padding:12px 16px; background:var(--accent); color:#000; font-weight:600; }
+  button.ghost { background:var(--card); color:var(--text); border:1px solid var(--line); }
+  button:disabled { opacity:.5; }
+  textarea, input { width:100%; font:inherit; color:var(--text); background:var(--card); border:1px solid var(--line);
+                    border-radius:10px; padding:12px; }
+  textarea { min-height:200px; resize:vertical; }
+  .row { display:flex; gap:8px; margin-top:12px; }
+  .row > * { flex:1; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin-bottom:10px; }
+  .card h3 { margin:0 0 6px; font-size:1rem; }
+  .tag { display:inline-block; font-size:.75rem; background:var(--line); border-radius:6px; padding:2px 8px; margin:0 6px 6px 0; color:var(--muted); }
+  .muted { color:var(--muted); font-size:.9rem; }
+  .prompt { font-size:.85rem; color:var(--muted); border-top:1px solid var(--line); margin-top:8px; padding-top:8px; }
+  ul { margin:0; padding-left:20px; }
+  #settings { display:none; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin-bottom:12px; }
+  #settings label { display:block; margin:8px 0 4px; font-size:.85rem; color:var(--muted); }
+  #status { color:var(--muted); margin-top:12px; }
+  #status.err { color:#ff6b6b; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎬 Shot List AI</h1>
+  <button class="ghost" id="gear" aria-label="Settings">⚙️</button>
+</header>
+
+<div id="settings">
+  <label for="key">Gemini API key (free at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>)</label>
+  <input id="key" type="password" autocomplete="off" placeholder="Paste your key">
+  <label for="model">Model</label>
+  <input id="model" value="gemini-2.5-flash">
+  <p class="muted">Your key is stored only in this browser and is sent only to Google.</p>
+  <button id="save">Save</button>
+</div>
+
+<textarea id="scene" placeholder="Paste your scene here…&#10;&#10;INT. DINER - NIGHT&#10;Rain taps the window. MAYA stirs her coffee, watching the door."></textarea>
+<div class="row">
+  <button id="go">Generate shot list</button>
+</div>
+<div id="status"></div>
+<div id="out"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d='') { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} }
+};
+
+$('key').value = store.get('key');
+$('model').value = store.get('model', 'gemini-2.5-flash');
+$('scene').value = store.get('scene');
+if (!$('key').value) $('settings').style.display = 'block';
+
+$('gear').onclick = () => { const s = $('settings'); s.style.display = s.style.display === 'block' ? 'none' : 'block'; };
+$('save').onclick = () => { store.set('key', $('key').value.trim()); store.set('model', $('model').value.trim()); $('settings').style.display = 'none'; };
+$('scene').oninput = () => store.set('scene', $('scene').value);
+
+const S = t => ({ type: 'STRING', description: t });
+const list = { type: 'ARRAY', items: { type: 'STRING' } };
+const schema = {
+  type: 'OBJECT',
+  properties: {
+    scene_title: S('Short title'),
+    mood_lighting: S('Mood and lighting notes for the whole scene'),
+    shots: { type: 'ARRAY', items: { type: 'OBJECT', properties: {
+      shot_number: { type: 'INTEGER' },
+      shot_type: S('e.g. wide, medium, close-up, OTS, insert'),
+      camera_movement: S('e.g. static, pan, dolly in, handheld'),
+      lens: S('e.g. 35mm, 85mm'),
+      description: S('What happens in the shot'),
+      purpose: S('Why this shot is used'),
+      lighting: S('Lighting for this shot'),
+      image_prompt: S('Text-to-image prompt for a storyboard frame')
+    }, required: ['shot_number','shot_type','camera_movement','lens','description','purpose','lighting','image_prompt'] } },
+    props: list, costumes: list, locations: list
+  },
+  required: ['scene_title','mood_lighting','shots','props','costumes','locations']
+};
+
+const SYSTEM = 'You are an experienced cinematographer and 1st AD. Given a scene from a script, return a practical, production-ready shot breakdown as JSON. Keep shots purposeful and cover the scene fully.';
+let result = null;
+
+$('go').onclick = async () => {
+  const key = store.get('key'), model = store.get('model', 'gemini-2.5-flash'), scene = $('scene').value.trim();
+  const status = $('status'); status.className = '';
+  if (!key) { $('settings').style.display = 'block'; status.textContent = 'Add your Gemini API key first.'; status.className = 'err'; return; }
+  if (!scene) { status.textContent = 'Paste a scene first.'; status.className = 'err'; return; }
+  $('go').disabled = true; status.textContent = 'Generating…'; $('out').innerHTML = '';
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYSTEM }] },
+        contents: [{ role: 'user', parts: [{ text: scene }] }],
+        generationConfig: { responseMimeType: 'application/json', responseSchema: schema }
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error?.message || `HTTP ${res.status}`);
+    const text = data.candidates?.[0]?.content?.parts?.map(p => p.text).join('') || '';
+    result = JSON.parse(text);
+    render(result); status.textContent = '';
+  } catch (e) {
+    status.textContent = 'Error: ' + e.message; status.className = 'err';
+  } finally { $('go').disabled = false; }
+};
+
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const ul = a => a?.length ? `<ul>${a.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '<p class="muted">None</p>';
+
+function render(r) {
+  $('out').innerHTML = `
+    <h2>${esc(r.scene_title)}</h2>
+    <div class="card">${esc(r.mood_lighting)}</div>
+    <h2>Shots</h2>
+    ${r.shots.map(s => `
+      <div class="card">
+        <h3>#${s.shot_number} · ${esc(s.shot_type)}</h3>
+        <span class="tag">${esc(s.camera_movement)}</span><span class="tag">${esc(s.lens)}</span>
+        <div>${esc(s.description)}</div>
+        <div class="muted"><b>Why:</b> ${esc(s.purpose)}</div>
+        <div class="muted"><b>Light:</b> ${esc(s.lighting)}</div>
+        <div class="prompt"><b>Storyboard prompt:</b> ${esc(s.image_prompt)}</div>
+      </div>`).join('')}
+    <h2>Props</h2><div class="card">${ul(r.props)}</div>
+    <h2>Costumes</h2><div class="card">${ul(r.costumes)}</div>
+    <h2>Locations</h2><div class="card">${ul(r.locations)}</div>
+    <div class="row">
+      <button class="ghost" id="copy">Copy</button>
+      <button class="ghost" id="csv">Download CSV</button>
+    </div>`;
+  $('copy').onclick = async () => { await navigator.clipboard.writeText(toMarkdown(r)); $('copy').textContent = 'Copied ✓'; };
+  $('csv').onclick = () => download('shot-list.csv', toCSV(r), 'text/csv');
+}
+
+function toMarkdown(r) {
+  return `# ${r.scene_title}\n\n${r.mood_lighting}\n\n## Shots\n` +
+    r.shots.map(s => `\n### #${s.shot_number} ${s.shot_type}\n- Camera: ${s.camera_movement}, ${s.lens}\n- ${s.description}\n- Why: ${s.purpose}\n- Light: ${s.lighting}\n- Prompt: ${s.image_prompt}`).join('\n') +
+    `\n\n## Props\n${r.props.map(x => '- ' + x).join('\n')}\n\n## Costumes\n${r.costumes.map(x => '- ' + x).join('\n')}\n\n## Locations\n${r.locations.map(x => '- ' + x).join('\n')}\n`;
+}
+function toCSV(r) {
+  const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const head = ['shot_number','shot_type','camera_movement','lens','description','purpose','lighting','image_prompt'];
+  return [head.join(','), ...r.shots.map(s => head.map(h => q(s[h])).join(','))].join('\n');
+}
+function download(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name; a.click();
+}
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+</script>
+</body>
+</html>
