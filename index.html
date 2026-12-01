@@ -60,6 +60,7 @@
 <div id="status"></div>
 <div id="out"></div>
 
+<script src="jspdf.umd.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const store = {
@@ -151,7 +152,9 @@ function render(r) {
     <div class="row">
       <button class="ghost" id="copy">Copy</button>
       <button class="ghost" id="csv">Download CSV</button>
+      <button class="ghost" id="pdf">Export PDF</button>
     </div>`;
+  $('pdf').onclick = () => exportPDF(r);
   $('copy').onclick = async () => { await navigator.clipboard.writeText(toMarkdown(r)); $('copy').textContent = 'Copied ✓'; };
   $('csv').onclick = () => download('shot-list.csv', toCSV(r), 'text/csv');
 }
@@ -166,6 +169,51 @@ function toCSV(r) {
   const head = ['shot_number','shot_type','camera_movement','lens','description','purpose','lighting','image_prompt'];
   return [head.join(','), ...r.shots.map(s => head.map(h => q(s[h])).join(','))].join('\n');
 }
+// jsPDF's built-in font only supports Latin-1, so swap common typographic characters for plain ones.
+const pdfText = s => String(s ?? '')
+  .replace(/[‘’]/g, "'").replace(/[“”]/g, '"')
+  .replace(/[–—]/g, '-').replace(/…/g, '...')
+  .replace(/[^\x09\x0A\x0D\x20-\x7E\xA0-\xFF]/g, '');
+
+async function exportPDF(r) {
+  const btn = $('pdf');
+  if (!window.jspdf) { btn.textContent = 'PDF library not loaded'; return; }
+  const doc = new window.jspdf.jsPDF({ unit: 'pt', format: 'a4' });
+  const M = 40, W = doc.internal.pageSize.getWidth() - M * 2, H = doc.internal.pageSize.getHeight() - M;
+  let y = M;
+  const write = (text, { size = 10, bold = false, color = 0, gap = 4 } = {}) => {
+    doc.setFont('helvetica', bold ? 'bold' : 'normal'); doc.setFontSize(size); doc.setTextColor(color);
+    for (const line of doc.splitTextToSize(pdfText(text), W)) {
+      if (y + size > H) { doc.addPage(); y = M; }
+      doc.text(line, M, y); y += size * 1.3;
+    }
+    y += gap;
+  };
+  write(r.scene_title, { size: 20, bold: true, gap: 8 });
+  write(r.mood_lighting, { color: 90, gap: 14 });
+  write('SHOTS', { size: 12, bold: true, gap: 6 });
+  for (const s of r.shots) {
+    write(`#${s.shot_number}  ${s.shot_type}  |  ${s.camera_movement}  |  ${s.lens}`, { size: 11, bold: true, gap: 2 });
+    write(s.description);
+    write('Why: ' + s.purpose, { color: 90, gap: 1 });
+    write('Light: ' + s.lighting, { color: 90, gap: 1 });
+    write('Prompt: ' + s.image_prompt, { size: 9, color: 120, gap: 10 });
+  }
+  for (const [title, items] of [['PROPS', r.props], ['COSTUMES', r.costumes], ['LOCATIONS', r.locations]]) {
+    write(title, { size: 12, bold: true, gap: 4 });
+    (items?.length ? items : ['None']).forEach(i => write('- ' + i, { gap: 1 }));
+    y += 8;
+  }
+  const name = (pdfText(r.scene_title).replace(/[^\w]+/g, '-').replace(/^-|-$/g, '') || 'shot-list') + '.pdf';
+  const blob = doc.output('blob');
+  const file = new File([blob], name, { type: 'application/pdf' });
+  try {
+    // On phones this opens the share sheet (Save to Files, AirDrop, WhatsApp...).
+    if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file] }); return; }
+  } catch (e) { if (e.name === 'AbortError') return; }
+  doc.save(name);
+}
+
 function download(name, text, type) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([text], { type }));

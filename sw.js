@@ -1,5 +1,5 @@
-const CACHE = 'shotlist-v1';
-const FILES = ['./', './index.html', './manifest.json', './icon.svg'];
+const CACHE = 'shotlist-v2';
+const FILES = ['./', './index.html', './manifest.json', './icon.svg', './jspdf.umd.min.js'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)));
